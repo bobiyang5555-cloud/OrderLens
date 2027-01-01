@@ -1,0 +1,577 @@
+{
+  "name": "Validate Jihuanshe OCR orders and save reviewed sales in n8n Data Tables",
+  "nodes": [
+    {
+      "name": "Set up and test",
+      "type": "n8n-nodes-base.manualTrigger",
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {},
+      "id": "1ef174fc-6f2e-4036-9289-858288313891",
+      "typeVersion": 1
+    },
+    {
+      "id": "03fd2018-38ed-4139-a287-2f9c0db73b03",
+      "name": "Create sales table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "OrderLensFreeSales03",
+        "columns": {
+          "column": [
+            {
+              "name": "orderId",
+              "type": "string"
+            },
+            {
+              "name": "soldAt",
+              "type": "string"
+            },
+            {
+              "name": "cents",
+              "type": "number"
+            },
+            {
+              "name": "status",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "position": [
+        260,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Build sample pages",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        520,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const page=(suffix,price)=>({width:941,lines:[{y:420,text:'Completed'},{y:564,text:'20300101120000'+suffix},{y:618,text:'2030-01-01 12:00:00'},{y:726,text:'¥'+price}]})\n return [{json:{pages:[page('0001','49.97'),page('0001','49.97'),page('0002','207.7'),page('0003','19.50'),page('0003','1950'),page('0004','?')]}}]"
+      },
+      "id": "9686b25c-4a49-4b68-8288-ddce2359f70b",
+      "typeVersion": 2
+    },
+    {
+      "name": "Receive OrderLens requests",
+      "type": "n8n-nodes-base.webhook",
+      "position": [
+        0,
+        380
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "orderlens-03",
+        "responseMode": "lastNode",
+        "responseData": "firstEntryJson",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "a48f9778-636c-4219-8bea-225fc3f11642",
+      "typeVersion": 2
+    },
+    {
+      "name": "Normalize OCR coordinates",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        820,
+        140
+      ],
+      "parameters": {
+        "jsCode": "const input=$input.first().json\n const pages=(input.body??input).pages\n if(!Array.isArray(pages)||!pages.length||pages.length>100)throw Error('Send 1 to 100 OCR pages.')\n return pages.map((p,i)=>{\n if(!Number.isFinite(p.width)||p.width<1||!Array.isArray(p.lines)||p.lines.length>2000)throw Error('Invalid OCR page')\n const lines=p.lines.map(l=>({y:Math.round(l.y*941/p.width),s:String(l.text).slice(0,200).normalize('NFKC').replace(/\\s/g,'')})).filter(l=>Number.isFinite(l.y)).sort((a,b)=>a.y-b.y)\n return {json:{page:i+1,width:p.width,lines}}\n })"
+      },
+      "id": "f7991818-f87e-4e11-a88a-f969b1be6240",
+      "typeVersion": 2
+    },
+    {
+      "name": "Match fields around order IDs",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1080,
+        140
+      ],
+      "parameters": {
+        "jsCode": "// Profile for a stacked order list, in units of a 941 px wide screen.\n const statuses={'已完成':'completed','已取消':'cancelled','待收货':'shipped','待发货':'paid','待付款':'unpaid','退货退款':'refund',Completed:'completed',Cancelled:'cancelled'}\n return $input.all().map(({json:{page,width,lines}})=>{\n const records=[],issues=[]\n if(width<700)return {json:{records,issues:[{page,reason:'low_resolution'}]}}\n for(const a of lines){\n const id=a.s.match(/(?:^|[^\\d])(20\\d{16})$/)?.[1]\n if(!id)continue\n function one(d,re){\n const matches=lines.filter(l=>Math.abs(l.y-a.y-d)<28).map(l=>l.s.match(re)).filter(Boolean)\n return matches.length===1?matches[0]:[]\n }\n const t=one(54,/(20\\d\\d)[一.\\-](\\d\\d)[一.\\-](\\d\\d)(\\d\\d):(\\d\\d):(\\d\\d)$/)\n const m=one(162,/¥(\\d{1,8})(?:\\.(\\d{1,2}))?$/)\n const status=statuses[one(-144,/(已完成|已取消|待收货|待发货|待付款|退货退款|Completed|Cancelled)$/)[1]]\n const time=t.length?t[1]+'-'+t[2]+'-'+t[3]+' '+t[4]+':'+t[5]+':'+t[6]:''\n const cents=m.length?Number(m[1])*100+Number((m[2]||'').padEnd(2,'0')):null\n records.push({page,id,time,cents,status:status||''})\n }\n if(!records.length||records.length!==lines.filter(l=>l.s.includes('¥')).length||lines.filter(l=>l.s.includes('订单编号')).length>records.length)issues.push({page,reason:'check_page'})\n return {json:{records,issues}}\n })"
+      },
+      "id": "8e384c95-f970-4a84-8a02-d688334e72d6",
+      "typeVersion": 2
+    },
+    {
+      "name": "Check dates and amounts",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1340,
+        140
+      ],
+      "parameters": {
+        "jsCode": "function timeMatch(id,d){\n if(!Number.isFinite(+d))return false\n return [-1000,0,1000].some(offset=>id.startsWith(new Date(+d+offset).toISOString().slice(0,19).replace(/\\D/g,'')))\n}\nconst issues=[],valid=[]\n for(const {json:p} of $input.all()){\n issues.push(...p.issues)\n for(const r of p.records){\n const d=new Date(r.time.replace(' ','T')+'Z')\n const matches=Number.isFinite(d.valueOf())&&d.toISOString().slice(0,19).replace('T',' ')===r.time&&timeMatch(r.id,d)\n if(!matches||!r.status||!Number.isSafeInteger(r.cents)||r.cents<0)issues.push({page:r.page,id:r.id,reason:'incomplete'})\n else {if(!r.id.startsWith(r.time.replace(/\\D/g,'')))r.timeOffset=true;valid.push(r)}\n }}\n return [{json:{valid,issues}}]"
+      },
+      "id": "fb4ecb82-8db3-4ff6-a35f-b086cfc5ee90",
+      "typeVersion": 2
+    },
+    {
+      "name": "Isolate conflicting orders",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1600,
+        140
+      ],
+      "parameters": {
+        "jsCode": "const {valid,issues}=$input.first().json\n const groups=new Map(),orders=[]\n let duplicates=0\n for(const r of valid){if(!groups.has(r.id))groups.set(r.id,[]);groups.get(r.id).push(r)}\n for(const [id,rows] of groups){\n const r=rows[0]\n if(rows.some(z=>z.cents!==r.cents||z.status!==r.status||z.time!==r.time)){issues.push({id,page:r.page,reason:'conflict'});continue}\n duplicates+=rows.length-1\n orders.push(r)\n }\n return [{json:{orders,duplicates,issues,observations:valid}}]"
+      },
+      "id": "6a3acd7a-21a8-402d-b188-ea2abfd58ae4",
+      "typeVersion": 2
+    },
+    {
+      "name": "Summarize completed sales",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1860,
+        140
+      ],
+      "parameters": {
+        "jsCode": "const data=$input.first().json\n const done=data.orders.filter(o=>o.status==='completed')\n const total=done.reduce((sum,o)=>sum+o.cents,0)\n return [{json:{version:1,...data,summary:{currency:'CNY',completed:done.length,totalCents:total,averageCents:done.length?Math.round(total/done.length):null}}}]"
+      },
+      "id": "8cc9d1ba-458b-46eb-bc1a-2fedc70f6487",
+      "typeVersion": 2
+    },
+    {
+      "id": "b41126cd-a7db-4ddc-b861-bfbf8c39ecb5",
+      "name": "Read all orders",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "OrderLensFreeSales03"
+        },
+        "returnAll": true,
+        "options": {}
+      },
+      "position": [
+        820,
+        510
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "id": "52e451f1-2d39-4007-8157-56a9b32aca08",
+      "name": "Format order history",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "const orders=$input.all().map(r=>r.json).filter(r=>r.orderId).map(r=>({id:r.orderId,time:r.soldAt,cents:r.cents,status:r.status}))\nreturn [{json:{orders}}]"
+      },
+      "position": [
+        1080,
+        510
+      ]
+    },
+    {
+      "id": "d8f6e038-8749-496d-9471-042dc8631993",
+      "name": "Validate reviewed fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "const statuses=['completed','cancelled','shipped','paid','unpaid','refund']\nfunction ask(ok,why){if(!ok)throw Error(why)}\nfunction timeMatch(id,d){\n if(!Number.isFinite(+d))return false\n return [-1000,0,1000].some(offset=>id.startsWith(new Date(+d+offset).toISOString().slice(0,19).replace(/\\D/g,'')))\n}\nfunction check(r){const d=new Date(r.time.replace(' ','T')+'Z')\nask(typeof r.id==='string'&&/^20\\d{16}$/.test(r.id)&&Number.isFinite(+d)&&d.toISOString().slice(0,19).replace('T',' ')===r.time&&timeMatch(r.id,d)&&Number.isSafeInteger(r.cents)&&r.cents>=0&&r.cents<1e10&&statuses.includes(r.status),'Check order ID, timestamp, amount and status')}\n\nconst {approved,rows}=$input.first().json.body\nif(approved!==true||!Array.isArray(rows)||!rows.length||rows.length>2000)throw Error('Expected a reviewed batch')\nconst seen=new Set()\nreturn rows.map(r=>{\n check(r)\n if(seen.has(r.id))throw Error('Duplicate ID')\n seen.add(r.id)\n return {json:{orderId:r.id,soldAt:r.time,cents:r.cents,status:r.status}}\n})"
+      },
+      "position": [
+        820,
+        880
+      ]
+    },
+    {
+      "id": "9b43f67a-2680-4046-9263-04f51a459259",
+      "name": "Upsert by order ID",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1,
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "OrderLensFreeSales03"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderId",
+              "condition": "eq",
+              "keyValue": "={{ $json.orderId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "orderId": "={{ $json.orderId }}",
+            "soldAt": "={{ $json.soldAt }}",
+            "cents": "={{ $json.cents }}",
+            "status": "={{ $json.status }}"
+          },
+          "matchingColumns": [
+            "orderId"
+          ],
+          "schema": [
+            {
+              "id": "orderId",
+              "displayName": "orderId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "soldAt",
+              "displayName": "soldAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "cents",
+              "displayName": "cents",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "position": [
+        1080,
+        880
+      ]
+    },
+    {
+      "id": "5113623c-45e9-48e8-8f0a-104e2df2304c",
+      "name": "Report processed rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "return [{json:{processed:$input.all().length}}]"
+      },
+      "position": [
+        1340,
+        880
+      ]
+    },
+    {
+      "name": "Route by operation",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.body.action === 'read' ? 1 : $json.body.action === 'write' ? 2 : 0 }}"
+      },
+      "position": [
+        260,
+        380
+      ],
+      "id": "15ef5ac4-dadc-4d0f-a7a5-063e1be7daf8"
+    },
+    {
+      "name": "Start here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -730,
+        -165
+      ],
+      "parameters": {
+        "content": "## OrderLens • Start here\nBy Nikki Yang · v0.3.0\n\n[Download OrderLens Free for Windows 11 x64 (ZIP)](https://github.com/bobiyang5555-cloud/OrderLens/releases/download/v0.3.0/OrderLens-Windows-x64-0.3.0.zip) · [License and checksums](https://github.com/bobiyang5555-cloud/OrderLens/releases/tag/v0.3.0) · [Setup guide](https://github.com/bobiyang5555-cloud/OrderLens/blob/v0.3.0/docs/guide.en.md)\n\n### How it works\nConvert OCR lines from Jihuanshe seller screenshots or video frames into orders. Inspect incomplete cards and conflicts before saving. The dashboard uses buyer payments in CNY, not net proceeds.\n\n### Setup steps\n1. Use a private local n8n project with Data Tables. Configure the credential below before running **Set up and test**. This creates or reuses OrderLensFreeSales03 and checks synthetic orders without storing them. Expect 2 completed orders, CNY 257.67, 1 duplicate and 2 issues.\n2. In **Receive OrderLens requests**, create a Header Auth credential. Name the header X-OrderLens-Key. Use the secret from the Windows companion or your own client. Publish and use POST /webhook/orderlens-03 on your private instance.\n3. Send JSON with action scan and pages as shown in Build sample pages. Use action read for history. Send action write with approved true and rows only after human review. Each row contains id, time, cents and status. IDs are strings.\n\n### Customization\nChange the status map, layout and timestamp rules together for other apps. Use one seller and one writer per table. Reusing an ID updates the existing row. Back up before importing. Never expose this endpoint publicly.",
+        "width": 590,
+        "height": 1260,
+        "color": 1
+      },
+      "id": "78b84713-879e-4fbd-bd7c-c8e3a27eddbf"
+    },
+    {
+      "name": "Initialize",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -165
+      ],
+      "parameters": {
+        "content": "## 01 · Prepare the table and test\nChoose **From Set up and test** in the trigger menu. Stop a waiting webhook first. Run once. Samples are never stored.",
+        "width": 770,
+        "height": 325,
+        "color": 7
+      },
+      "id": "5a8bc89d-6f2b-4968-b4f8-bd314918844c"
+    },
+    {
+      "name": "Intake",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        220
+      ],
+      "parameters": {
+        "content": "## 02 · Authenticate and route\nChoose **Create new credential** even if n8n selected an existing one. Use Header Auth with X-OrderLens-Key. Never edit a shared credential.",
+        "width": 770,
+        "height": 345,
+        "color": 7
+      },
+      "id": "e7c4fe1d-b7c1-4585-875c-09b1bb2a4bea"
+    },
+    {
+      "name": "Match fields",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        -50
+      ],
+      "parameters": {
+        "content": "## 03 · Match visible fields\nGroup text by position around 18-digit IDs. Cropped or narrow pages may need another screenshot.",
+        "width": 490,
+        "height": 340,
+        "color": 7
+      },
+      "id": "de3bc1df-2fc1-471a-a696-7f5cb5d23743"
+    },
+    {
+      "name": "Review",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1280,
+        -50
+      ],
+      "parameters": {
+        "content": "## 04 · Check and summarize\nExclude conflicts and count identical orders once. Keep observations for frame comparison. Check decimal points manually.",
+        "width": 770,
+        "height": 340,
+        "color": 7
+      },
+      "id": "38417171-b95c-4dd4-8c9f-a3ca222f21d4"
+    },
+    {
+      "name": "Read history",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        340
+      ],
+      "parameters": {
+        "content": "## 05 · Load the ledger\nReturn approved records for the dashboard. An empty table returns an empty list.",
+        "width": 610,
+        "height": 320,
+        "color": 7
+      },
+      "id": "993d16bb-ca9e-4c77-8608-51da758e63ec"
+    },
+    {
+      "name": "Save reviewed rows",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        710
+      ],
+      "parameters": {
+        "content": "## 06 · Save approved orders\nValidate the full batch before updating by order ID. The client checks for changes and reads back the saved rows.",
+        "width": 820,
+        "height": 340,
+        "color": 7
+      },
+      "id": "f181c706-f630-474c-88d4-9e4aceaed9dd"
+    }
+  ],
+  "connections": {
+    "Set up and test": {
+      "main": [
+        [
+          {
+            "node": "Create sales table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create sales table": {
+      "main": [
+        [
+          {
+            "node": "Build sample pages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Receive OrderLens requests": {
+      "main": [
+        [
+          {
+            "node": "Route by operation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by operation": {
+      "main": [
+        [
+          {
+            "node": "Normalize OCR coordinates",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Read all orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Validate reviewed fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build sample pages": {
+      "main": [
+        [
+          {
+            "node": "Normalize OCR coordinates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize OCR coordinates": {
+      "main": [
+        [
+          {
+            "node": "Match fields around order IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Match fields around order IDs": {
+      "main": [
+        [
+          {
+            "node": "Check dates and amounts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check dates and amounts": {
+      "main": [
+        [
+          {
+            "node": "Isolate conflicting orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Isolate conflicting orders": {
+      "main": [
+        [
+          {
+            "node": "Summarize completed sales",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read all orders": {
+      "main": [
+        [
+          {
+            "node": "Format order history",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate reviewed fields": {
+      "main": [
+        [
+          {
+            "node": "Upsert by order ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert by order ID": {
+      "main": [
+        [
+          {
+            "node": "Report processed rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false
+  },
+  "active": false
+}
